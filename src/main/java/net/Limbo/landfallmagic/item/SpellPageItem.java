@@ -6,14 +6,24 @@ import net.Limbo.landfallmagic.landfallmagic;
 import net.Limbo.landfallmagic.spell.Spell;
 import net.Limbo.landfallmagic.spell.SpellForm;
 import net.Limbo.landfallmagic.spell.effect.SpellEffectRegistry;
+import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
 import net.minecraft.sounds.SoundSource;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResultHolder;
+import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.UseAnim;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.EntityHitResult;
+import net.minecraft.world.phys.HitResult;
+
+import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 
 public class SpellPageItem extends Item {
 
@@ -24,109 +34,142 @@ public class SpellPageItem extends Item {
     @Override
     public InteractionResultHolder<ItemStack> use(Level pLevel, Player pPlayer, InteractionHand pUsedHand) {
         ItemStack itemStack = pPlayer.getItemInHand(pUsedHand);
-
-        // DEBUG: Log that the method was called
-        landfallmagic.LOGGER.info("SpellPageItem.use() called on {} side", pLevel.isClientSide ? "CLIENT" : "SERVER");
-
         Spell spell = getSpell(itemStack);
 
-        // DEBUG: Log spell retrieval result
         if (spell == null) {
-            landfallmagic.LOGGER.error("No spell found on spell page item!");
-            pPlayer.sendSystemMessage(Component.literal("DEBUG: No spell data found on this item!"));
             return InteractionResultHolder.fail(itemStack);
-        } else {
-            landfallmagic.LOGGER.info("Found spell: {} (Form: {}, Element: {})",
-                    spell.name(), spell.form(), spell.primaryElement());
         }
 
-        if (!pLevel.isClientSide) {
-            // Get the spell's effects from our new registry
+        SpellEffectRegistry.SpellEffects effects = SpellEffectRegistry.getEffectsFor(spell);
+        if (effects != null) {
+            pPlayer.startUsingItem(pUsedHand);
+            return InteractionResultHolder.consume(itemStack);
+        }
+
+        return InteractionResultHolder.fail(itemStack);
+    }
+
+    @Override
+    public void releaseUsing(ItemStack pStack, Level pLevel, LivingEntity pLivingEntity, int pTimeCharged) {
+        if (pLivingEntity instanceof Player pPlayer) {
+            Spell spell = getSpell(pStack);
+            if (spell == null) return;
+
             SpellEffectRegistry.SpellEffects effects = SpellEffectRegistry.getEffectsFor(spell);
+            if (effects == null) return;
 
-            if (effects != null) {
-                landfallmagic.LOGGER.info("Found spell effects for: {}", spell.name());
-
-                // This handles all projectile spells now!
-                if (spell.form() == SpellForm.PROJECTILE) {
-                    landfallmagic.LOGGER.info("Casting projectile spell: {}", spell.name());
-                    castProjectile(pLevel, pPlayer, itemStack, spell, effects);
+            int castTime = effects.castingTime();
+            if ((getUseDuration(pStack, pLivingEntity) - pTimeCharged) >= castTime) {
+                if (!pLevel.isClientSide) {
+                    if (spell.form() == SpellForm.PROJECTILE) {
+                        castProjectile(pLevel, pPlayer, pStack, spell, effects);
+                    } else if (spell.form() == SpellForm.SELF) {
+                        castSelf(pLevel, pPlayer, pStack, spell, effects);
+                    } else if (spell.form() == SpellForm.ZONE) {
+                        castZone(pLevel, pPlayer, pStack, spell, effects);
+                    } else if (spell.form() == SpellForm.TOUCH) {
+                        castTouch(pLevel, pPlayer, pStack, spell, effects);
+                    } else {
+                        landfallmagic.LOGGER.info("Spell form {} not yet implemented", spell.form());
+                        pPlayer.sendSystemMessage(Component.literal("This spell form (" + spell.form() + ") has not yet been implemented!"));
+                    }
                 }
-                // We can add handlers for other forms like SELF, ZONE, etc. here later
-                else {
-                    landfallmagic.LOGGER.info("Spell form {} not yet implemented", spell.form());
-                    pPlayer.sendSystemMessage(Component.literal("This spell form (" + spell.form() + ") has not yet been implemented!"));
-                }
-            } else {
-                landfallmagic.LOGGER.error("No spell effects found for: {}", spell.name());
-                pPlayer.sendSystemMessage(Component.literal("This spell (" + spell.name() + ") has no defined effect!"));
             }
         }
-        return InteractionResultHolder.sidedSuccess(itemStack, pLevel.isClientSide());
+    }
+
+    @Override
+    public int getUseDuration(ItemStack pStack, LivingEntity p_344979_) {
+        return 72000;
+    }
+
+    @Override
+    public UseAnim getUseAnimation(ItemStack pStack) {
+        return UseAnim.BOW;
     }
 
     private void castProjectile(Level level, Player player, ItemStack stack, Spell spell, SpellEffectRegistry.SpellEffects effects) {
-        landfallmagic.LOGGER.info("castProjectile called for spell: {}", spell.name());
-
         try {
-            // Play the casting sound defined in the registry
             level.playSound(null, player.getX(), player.getY(), player.getZ(), effects.castSound(), SoundSource.PLAYERS, 0.7F, 1.2F);
 
-            // Spawn the generic projectile and give it the spell data
             SpellProjectileEntity projectile = new SpellProjectileEntity(level, player, spell);
             projectile.shootFromRotation(player, player.getXRot(), player.getYRot(), 0.0F, 1.5F, 1.0F);
             level.addFreshEntity(projectile);
 
-            landfallmagic.LOGGER.info("Successfully spawned projectile for spell: {}", spell.name());
-
-            // Add a cooldown
-            player.getCooldowns().addCooldown(this, 20); // 1 second cooldown
+            player.getCooldowns().addCooldown(this, effects.cooldown());
         } catch (Exception e) {
             landfallmagic.LOGGER.error("Error casting projectile spell: ", e);
-            player.sendSystemMessage(Component.literal("Error casting spell: " + e.getMessage()));
         }
     }
 
-    public static void setSpell(ItemStack stack, Spell spell) {
+    private void castSelf(Level level, Player player, ItemStack stack, Spell spell, SpellEffectRegistry.SpellEffects effects) {
         try {
-            if (spell == null || stack == null || stack.isEmpty()) {
-                landfallmagic.LOGGER.error("Cannot set spell - null parameters: spell={}, stack={}", spell, stack);
-                return;
+            level.playSound(null, player.getX(), player.getY(), player.getZ(), effects.castSound(), SoundSource.PLAYERS, 0.7F, 1.2F);
+
+            Consumer<LivingEntity> selfCastEffect = SpellEffectRegistry.getSelfCastEffectsFor(spell);
+            if(selfCastEffect != null) {
+                selfCastEffect.accept(player);
             }
 
-            if (ModDataComponents.SPELL == null || ModDataComponents.SPELL.get() == null) {
-                landfallmagic.LOGGER.error("ModDataComponents.SPELL is null! Cannot set spell data.");
-                return;
-            }
-
-            stack.set(ModDataComponents.SPELL.get(), spell);
-            landfallmagic.LOGGER.info("Successfully set spell {} on item stack", spell.name());
+            player.getCooldowns().addCooldown(this, effects.cooldown());
         } catch (Exception e) {
-            landfallmagic.LOGGER.error("Error in SpellPageItem.setSpell: ", e);
+            landfallmagic.LOGGER.error("Error casting self spell: ", e);
         }
+    }
+
+    private void castZone(Level level, Player player, ItemStack stack, Spell spell, SpellEffectRegistry.SpellEffects effects) {
+        try {
+            HitResult hitResult = player.pick(20, 0, false);
+            if (hitResult.getType() == HitResult.Type.BLOCK) {
+                BlockPos targetPos = ((BlockHitResult) hitResult).getBlockPos();
+                level.playSound(null, player.getX(), player.getY(), player.getZ(), effects.castSound(), SoundSource.PLAYERS, 0.7F, 1.2F);
+
+                BiConsumer<Level, BlockPos> zoneCastEffect = SpellEffectRegistry.getZoneCastEffectsFor(spell);
+                if (zoneCastEffect != null) {
+                    zoneCastEffect.accept(level, targetPos);
+                }
+
+                player.getCooldowns().addCooldown(this, effects.cooldown());
+            }
+        } catch (Exception e) {
+            landfallmagic.LOGGER.error("Error casting zone spell: ", e);
+        }
+    }
+
+    private void castTouch(Level level, Player player, ItemStack stack, Spell spell, SpellEffectRegistry.SpellEffects effects) {
+        try {
+            HitResult hitResult = player.pick(5, 0, false); // 5 block reach
+            if (hitResult.getType() == HitResult.Type.ENTITY) {
+                EntityHitResult entityHitResult = (EntityHitResult) hitResult;
+                if (entityHitResult.getEntity() instanceof LivingEntity target) {
+                    level.playSound(null, player.getX(), player.getY(), player.getZ(), effects.castSound(), SoundSource.PLAYERS, 0.7F, 1.2F);
+
+                    BiConsumer<LivingEntity, LivingEntity> touchCastEffect = SpellEffectRegistry.getTouchCastEffectsFor(spell);
+                    if (touchCastEffect != null) {
+                        touchCastEffect.accept(player, target);
+                    }
+
+                    player.getCooldowns().addCooldown(this, effects.cooldown());
+                }
+            }
+        } catch (Exception e) {
+            landfallmagic.LOGGER.error("Error casting touch spell: ", e);
+        }
+    }
+
+
+    public static void setSpell(ItemStack stack, Spell spell) {
+        if (spell == null || stack == null || stack.isEmpty()) {
+            return;
+        }
+        stack.set(ModDataComponents.SPELL.get(), spell);
     }
 
     public static Spell getSpell(ItemStack stack) {
-        try {
-            if (stack == null || stack.isEmpty()) {
-                landfallmagic.LOGGER.debug("Cannot get spell - stack is null or empty");
-                return null;
-            }
-
-            if (ModDataComponents.SPELL == null || ModDataComponents.SPELL.get() == null) {
-                landfallmagic.LOGGER.error("ModDataComponents.SPELL is null! Cannot get spell data.");
-                return null;
-            }
-
-            Spell spell = stack.get(ModDataComponents.SPELL.get());
-            if (spell != null) {
-                landfallmagic.LOGGER.debug("No spell data found on item stack");
-            }
-            return spell;
-        } catch (Exception e) {
-            landfallmagic.LOGGER.error("Error in SpellPageItem.getSpell: ", e);
+        if (stack == null || stack.isEmpty()) {
             return null;
         }
+        return stack.get(ModDataComponents.SPELL.get());
     }
 
     @Override
